@@ -15,7 +15,7 @@ namespace kuiper\jsonrpc\fixtures\service;
 
 use kuiper\jsonrpc\attribute\JsonRpcService;
 
-#[JsonRpcService]
+#[JsonRpcService(service: 'calculator')]
 class CalculatorServiceImpl implements CalculatorService
 {
     /**

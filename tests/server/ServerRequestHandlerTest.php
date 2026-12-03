@@ -1,114 +1,130 @@
 <?php
 
-/*
- * This file is part of the Kuiper package.
- *
- * (c) Ye Wenbin <wenbinye@gmail.com>
- *
- * For the full copyright and license information, please view the LICENSE
- * file that was distributed with this source code.
- */
-
 declare(strict_types=1);
 
 namespace kuiper\jsonrpc\server;
 
-use GuzzleHttp\Psr7\ServerRequest;
-use kuiper\helper\Arrays;
-use kuiper\jsonrpc\core\JsonRpcProtocol;
-use kuiper\reflection\ReflectionDocBlockFactory;
+use kuiper\rpc\codec\CodecRegistry;
+use kuiper\rpc\codec\HttpJsonRpcCodec;
 use kuiper\rpc\fixtures\User;
 use kuiper\rpc\fixtures\UserService;
+use kuiper\rpc\message\ServiceLocatorImpl;
+use kuiper\rpc\server\DefaultRpcServerResponseFactory;
+use kuiper\rpc\server\InMemoryServiceRegistry;
+use kuiper\rpc\server\RpcArgumentResolver;
+use kuiper\rpc\server\RpcServer;
 use kuiper\rpc\server\RpcServerRpcRequestHandler;
-use kuiper\rpc\server\Service;
-use kuiper\rpc\ServiceLocatorImpl;
+use kuiper\rpc\transporter\message\HttpTransportRequest;
 use kuiper\serializer\Serializer;
-use kuiper\swoole\constants\ServerType;
-use kuiper\swoole\ServerPort;
-use Laminas\Diactoros\ResponseFactory;
-use Laminas\Diactoros\StreamFactory;
-use Mockery;
+use kuiper\reflection\ReflectionDocBlockFactory;
+use Mockery as m;
 use PHPUnit\Framework\TestCase;
-use ReflectionClass;
-use ReflectionMethod;
 
+/**
+ * v0.9 服务端编排：TransportRequest → RpcServer（codec 解码 →
+ * RpcServerRpcRequestHandler 调用服务 → codec 编码）→ TransportResponse。
+ */
 class ServerRequestHandlerTest extends TestCase
 {
-    public function testName()
+    public function testHandleFindUser(): void
     {
-        $user = new User();
-        $user->setId(1);
-        $user->setName('john');
+        $user = new User(1, 'john');
 
-        $userService = Mockery::mock(UserService::class);
+        $userService = m::mock(UserService::class);
         $userService->shouldReceive('findUser')
             ->with(1)
             ->andReturn($user);
         $userService->shouldReceive('saveUser')
-            ->with(Mockery::capture($savedUser));
+            ->with(m::on(function (User $savedUser): bool {
+                return 2 === $savedUser->getId() && 'mary' === $savedUser->getName();
+            }));
 
-        $reflectionDocBlockFactory = ReflectionDocBlockFactory::getInstance();
-        $normalizer = new Serializer($reflectionDocBlockFactory);
-        $services = $this->buildServices([UserService::class => $userService]);
-        $handler = new RpcServerRpcRequestHandler(
-            $services,
-            new JsonRpcServerResponseFactory(new ResponseFactory(), new StreamFactory())
+        $rpcServer = $this->createRpcServer($userService);
+
+        $response = $rpcServer->handle(new HttpTransportRequest(
+            'http://localhost/rpc',
+            'POST',
+            json_encode([
+                'jsonrpc' => '2.0',
+                'id' => 1,
+                'method' => 'kuiper.rpc.fixtures.UserService.findUser',
+                'params' => [1],
+            ]),
+            ['Content-Type' => 'application/json']
+        ));
+        $this->assertEquals(
+            [
+                'jsonrpc' => '2.0',
+                'id' => 1,
+                'result' => [['id' => 1, 'name' => 'john']],
+            ],
+            json_decode($response->getContent(), true)
         );
+    }
 
-        $request = new ServerRequest('POST', '/', [], json_encode([
-            'jsonrpc' => '2.0',
-            'id' => 1,
-            'method' => 'kuiper.rpc.fixtures.UserService.findUser',
-            'params' => [1],
-        ]));
-        $rpcMethodFactory = new JsonRpcServerMethodFactory($services, $normalizer, $reflectionDocBlockFactory);
-        $requestFactory = new JsonRpcServerRequestFactory($rpcMethodFactory);
-        $response = $handler->handle($requestFactory->createRequest($request));
-        $this->assertEquals('{"jsonrpc":"2.0","id":1,"result":{"id":1,"name":"john"}}'.JsonRpcProtocol::EOF, (string) $response->getBody());
+    public function testHandleSaveUserDeserializesDto(): void
+    {
+        $savedUser = null;
+        $userService = m::mock(UserService::class);
+        $userService->shouldReceive('saveUser')
+            ->with(m::capture($savedUser));
 
-        $request = new ServerRequest('POST', '/', [], json_encode([
-            'jsonrpc' => '2.0',
-            'id' => 1,
-            'method' => 'kuiper.rpc.fixtures.UserService.findUser',
-            'params' => [1],
-            '@extended' => '1.0',
-        ]));
-        $rpcMethodFactory = new JsonRpcServerMethodFactory($services, $normalizer, $reflectionDocBlockFactory);
-        $requestFactory = new JsonRpcServerRequestFactory($rpcMethodFactory);
-        $response = $handler->handle($requestFactory->createRequest($request));
-        $this->assertEquals('{"@extended":"1.0","jsonrpc":"2.0","id":1,"result":[{"id":1,"name":"john"}]}'.JsonRpcProtocol::EOF, (string) $response->getBody());
-
-        $request = new ServerRequest('POST', '/', [], json_encode([
-            'jsonrpc' => '2.0',
-            'id' => 1,
-            'method' => 'kuiper.rpc.fixtures.UserService.saveUser',
-            'params' => [['id' => 2, 'name' => 'mary']],
-        ]));
-        $handler->handle($requestFactory->createRequest($request));
+        $rpcServer = $this->createRpcServer($userService);
+        $rpcServer->handle(new HttpTransportRequest(
+            'http://localhost/rpc',
+            'POST',
+            json_encode([
+                'jsonrpc' => '2.0',
+                'id' => 1,
+                'method' => 'kuiper.rpc.fixtures.UserService.saveUser',
+                'params' => [['id' => 2, 'name' => 'mary']],
+            ]),
+            ['Content-Type' => 'application/json']
+        ));
         $this->assertNotNull($savedUser);
         $this->assertInstanceOf(User::class, $savedUser);
         $this->assertEquals(2, $savedUser->getId());
+        $this->assertEquals('mary', $savedUser->getName());
     }
 
-    /**
-     * @param array $services
-     *
-     * @return Service[]
-     */
-    protected function buildServices(array $services): array
+    public function testUnknownMethodReturnsError(): void
     {
-        $ret = [];
-        foreach ($services as $name => $service) {
-            $class = new ReflectionClass($name);
-            $locator = new ServiceLocatorImpl(str_replace('\\', '.', $name));
-            $ret[$locator->getName()] = new Service(
-                $locator,
-                $service,
-                Arrays::assoc($class->getMethods(ReflectionMethod::IS_PUBLIC), 'name'),
-                new ServerPort('', 0, ServerType::TCP)
-            );
-        }
+        $userService = m::mock(UserService::class);
+        $userService->shouldNotReceive('findUser');
 
-        return $ret;
+        $rpcServer = $this->createRpcServer($userService);
+        $response = $rpcServer->handle(new HttpTransportRequest(
+            'http://localhost/rpc',
+            'POST',
+            json_encode([
+                'jsonrpc' => '2.0',
+                'id' => 1,
+                'method' => 'kuiper.rpc.fixtures.UserService.missing',
+                'params' => [],
+            ]),
+            ['Content-Type' => 'application/json']
+        ));
+        $body = json_decode($response->getContent(), true);
+        $this->assertArrayHasKey('error', $body);
+    }
+
+    private function createRpcServer(object $service): RpcServer
+    {
+        $registry = new InMemoryServiceRegistry();
+        $registry->registerService(
+            new ServiceLocatorImpl('kuiper.rpc.fixtures.UserService', '', '1.0'),
+            $service
+        );
+        $reflectionDocBlockFactory = ReflectionDocBlockFactory::getInstance();
+        $normalizer = new Serializer();
+
+        $handler = new RpcServerRpcRequestHandler(
+            $registry,
+            new DefaultRpcServerResponseFactory(),
+            null,
+            new RpcArgumentResolver($normalizer, $reflectionDocBlockFactory)
+        );
+
+        return new RpcServer(new CodecRegistry([new HttpJsonRpcCodec()]), $handler);
     }
 }

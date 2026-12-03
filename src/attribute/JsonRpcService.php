@@ -1,46 +1,26 @@
 <?php
 
-/*
- * This file is part of the Kuiper package.
- *
- * (c) Ye Wenbin <wenbinye@gmail.com>
- *
- * For the full copyright and license information, please view the LICENSE
- * file that was distributed with this source code.
- */
-
 declare(strict_types=1);
 
 namespace kuiper\jsonrpc\attribute;
 
-use Attribute;
-use kuiper\di\attribute\ComponentTrait;
-use kuiper\di\Component;
+use kuiper\rpc\attribute\RpcService;
 
-#[Attribute(Attribute::TARGET_CLASS)]
-class JsonRpcService implements Component
+/**
+ * v0.8 的 JSON-RPC 服务端标注，v0.9 由 {@see RpcService} 取代。
+ *
+ * 保留为 RpcService 的子类：v0.9 的服务注册扫描使用 IS_INSTANCEOF，
+ * 旧项目里 tars-generator 0.7 生成的 #[JsonRpcService] 接口无需重新生成。
+ *
+ * 构造参数顺序与 v0.8 保持一致（service, version），位置与具名传参均兼容。
+ */
+#[\Attribute(\Attribute::TARGET_CLASS)]
+class JsonRpcService extends RpcService
 {
-    use ComponentTrait;
-
     public function __construct(
-        private readonly ?string $service = null,
-        private readonly ?string $version = null)
-    {
-    }
-
-    /**
-     * @return string|null
-     */
-    public function getService(): ?string
-    {
-        return $this->service;
-    }
-
-    /**
-     * @return string|null
-     */
-    public function getVersion(): ?string
-    {
-        return $this->version;
+        ?string $service = null,
+        ?string $version = null,
+    ) {
+        parent::__construct(service: $service ?? '', version: $version ?? '');
     }
 }

@@ -1,14 +1,5 @@
 <?php
 
-/*
- * This file is part of the Kuiper package.
- *
- * (c) Ye Wenbin <wenbinye@gmail.com>
- *
- * For the full copyright and license information, please view the LICENSE
- * file that was distributed with this source code.
- */
-
 declare(strict_types=1);
 
 namespace kuiper\jsonrpc\client;
@@ -17,111 +8,103 @@ use GuzzleHttp\Client;
 use GuzzleHttp\Handler\MockHandler;
 use GuzzleHttp\HandlerStack;
 use GuzzleHttp\Middleware;
-use GuzzleHttp\Psr7\HttpFactory;
-use GuzzleHttp\Psr7\Response;
-use kuiper\jsonrpc\core\JsonRpcProtocol;
+use kuiper\jsonrpc\attribute\JsonRpcClient;
 use kuiper\reflection\ReflectionDocBlockFactory;
-use kuiper\resilience\core\SimpleCounter;
+use kuiper\rpc\client\DefaultRpcRequestHandler;
 use kuiper\rpc\client\ProxyGenerator;
-use kuiper\rpc\client\RequestIdGenerator;
-use kuiper\rpc\client\RpcClient;
 use kuiper\rpc\client\RpcExecutorFactory;
-use kuiper\rpc\client\RpcResponseFactoryInterface;
-use kuiper\rpc\client\RpcResponseNormalizer;
+use kuiper\rpc\client\RpcRequestFactory;
+use kuiper\rpc\codec\CodecRegistry;
+use kuiper\rpc\codec\HttpJsonRpcCodec;
 use kuiper\rpc\fixtures\HelloService;
 use kuiper\rpc\fixtures\User;
 use kuiper\rpc\fixtures\UserService;
+use kuiper\rpc\transporter\Endpoint;
 use kuiper\rpc\transporter\GuzzleHttpTransporter;
-use kuiper\serializer\normalizer\ExceptionNormalizer;
 use kuiper\serializer\Serializer;
-use Laminas\Diactoros\RequestFactory;
-use PHPUnit\Framework\TestCase;
 
-class JsonRpcClientTest extends TestCase
+class JsonRpcClientTest extends \kuiper\jsonrpc\TestCase
 {
-    /**
-     * @var MockHandler
-     */
-    private $mockHandler;
+    private ?MockHandler $mockHandler = null;
 
     /**
      * @var array
      */
-    private $requests;
+    private array $requests = [];
 
-    private function createClient(string $clientInterface, RpcResponseFactoryInterface $responseFactory = null)
+    private function createClient(string $clientInterface): object
     {
         $proxyGenerator = new ProxyGenerator();
         $generatedClass = $proxyGenerator->generate($clientInterface);
         $generatedClass->eval();
         $class = $generatedClass->getClassName();
-        $mock = new MockHandler();
-        $requests = [];
-        $history = Middleware::history($requests);
-        $handlerStack = HandlerStack::create($mock);
+
+        $this->mockHandler = new MockHandler();
+        $this->requests = [];
+        $history = Middleware::history($this->requests);
+        $handlerStack = HandlerStack::create($this->mockHandler);
         $handlerStack->push($history);
         $client = new Client(['handler' => $handlerStack]);
 
+        $reflectionDocBlockFactory = ReflectionDocBlockFactory::getInstance();
+        $serializer = new Serializer();
         $transporter = new GuzzleHttpTransporter($client);
-        $rpcMethodFactory = new JsonRpcMethodFactory();
-        $httpFactory = new HttpFactory();
-        $requestFactory = new JsonRpcRequestFactory(new RequestFactory(), $httpFactory, $rpcMethodFactory, new RequestIdGenerator(new SimpleCounter(), 0), '/');
-        if (null === $responseFactory) {
-            $responseFactory = new SimpleJsonRpcResponseFactory();
-        }
-        $rpcClient = new RpcClient($transporter, $responseFactory);
-        $rpcExecutorFactory = new RpcExecutorFactory($requestFactory, $rpcClient);
+        $handler = new DefaultRpcRequestHandler($transporter, new CodecRegistry([new HttpJsonRpcCodec()]));
+        $executorFactory = new RpcExecutorFactory(
+            $handler,
+            [],
+            new RpcRequestFactory($serializer, Endpoint::fromString('http://127.0.0.1:8080/rpc')),
+            $serializer,
+            $reflectionDocBlockFactory
+        );
 
-        $this->mockHandler = $mock;
-        $this->requests = &$requests;
-
-        return new $class($rpcExecutorFactory);
+        return new $class($executorFactory);
     }
 
-    public function testSimple()
+    public function testProxyGeneratorAcceptsJsonRpcClientSubclass(): void
+    {
+        $reflection = new \ReflectionClass(HelloService::class);
+        $attributes = $reflection->getAttributes(JsonRpcClient::class, \ReflectionAttribute::IS_INSTANCEOF);
+        $this->assertCount(1, $attributes);
+        $this->assertInstanceOf(JsonRpcClient::class, $attributes[0]->newInstance());
+    }
+
+    public function testSimple(): void
     {
         $proxy = $this->createClient(HelloService::class);
         $this->mockHandler->append(
-            new Response(200, [], json_encode([
-                'jsonrpc' => JsonRpcProtocol::VERSION,
+            new \GuzzleHttp\Psr7\Response(200, [], json_encode([
+                'jsonrpc' => '2.0',
                 'id' => 1,
                 'result' => ['hello world'],
             ]))
         );
         $result = $proxy->hello('world');
-        $this->assertEquals($result, 'hello world');
+        $this->assertEquals('hello world', $result);
         $request = json_decode((string) $this->requests[0]['request']->getBody(), true);
         $this->assertEquals('kuiper.rpc.fixtures.HelloService.hello', $request['method']);
-        $this->assertEquals(['world'], $request['params']);
-        // echo $request->getBody();
+        // v0.9 的 HttpJsonRpcCodec 用 by-name 参数形式（严格 JSON-RPC 2.0 允许）
+        $this->assertEquals(['name' => 'world'], $request['params']);
     }
 
-    public function testNormalizer()
+    public function testNormalizer(): void
     {
-        $reflectionDocBlockFactory = ReflectionDocBlockFactory::getInstance();
-        $normalizer = new Serializer($reflectionDocBlockFactory);
-        $responseFactory = new JsonRpcResponseFactory(new RpcResponseNormalizer($normalizer, $reflectionDocBlockFactory), new ExceptionNormalizer());
-        $proxy = $this->createClient(UserService::class, $responseFactory);
-        $user = new User();
-        $user->setId(1);
-        $user->setName('john');
+        $proxy = $this->createClient(UserService::class);
+        $user = new User(1, 'john');
 
         $this->mockHandler->append(
-            new Response(200, [], json_encode([
-                JsonRpcProtocol::EXTENDED => true,
-                'jsonrpc' => JsonRpcProtocol::VERSION,
+            new \GuzzleHttp\Psr7\Response(200, [], json_encode([
+                'jsonrpc' => '2.0',
                 'id' => 1,
                 'result' => [$user],
             ])),
-            new Response(200, [], json_encode([
-                JsonRpcProtocol::EXTENDED => true,
-                'jsonrpc' => JsonRpcProtocol::VERSION,
+            new \GuzzleHttp\Psr7\Response(200, [], json_encode([
+                'jsonrpc' => '2.0',
                 'id' => 2,
                 'result' => [[$user], 2],
             ])),
-            new Response(200, [], json_encode([
-                JsonRpcProtocol::EXTENDED => true,
-                'jsonrpc' => JsonRpcProtocol::VERSION,
+            new \GuzzleHttp\Psr7\Response(200, [], json_encode([
+                'jsonrpc' => '2.0',
                 'id' => 3,
                 'result' => [null],
             ]))
@@ -130,22 +113,22 @@ class JsonRpcClientTest extends TestCase
         /** @var UserService $proxy */
         $result = $proxy->findUser(1);
         $this->assertInstanceOf(User::class, $result);
+        $this->assertEquals(1, $result->getId());
 
         $request = json_decode((string) $this->requests[0]['request']->getBody(), true);
         $this->assertEquals('kuiper.rpc.fixtures.UserService.findUser', $request['method']);
-        $this->assertEquals([1], $request['params']);
+        $this->assertEquals(['id' => 1], $request['params']);
 
+        // out 参数：v0.9 代理通过 executeAll() 把引用参数回填给调用方
         $users = $proxy->findAllUser($total);
         $this->assertEquals(2, $total);
         $this->assertCount(1, $users);
+        $this->assertInstanceOf(User::class, $users[0]);
 
-        $user = new User();
-        $user->setId(2);
-        $user->setName('mary');
-        $proxy->saveUser($user);
+        $proxy->saveUser(new User(2, 'mary'));
         $request = json_decode((string) $this->requests[2]['request']->getBody(), true);
-        // print_r($request);
         $this->assertEquals('kuiper.rpc.fixtures.UserService.saveUser', $request['method']);
-        // echo $request->getBody();
+        // out 参数不出现在请求参数里；DTO 参数为 by-name 形式
+        $this->assertEquals(['user' => ['id' => 2, 'name' => 'mary']], $request['params']);
     }
 }

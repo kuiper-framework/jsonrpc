@@ -1,66 +1,95 @@
 <?php
 
-/*
- * This file is part of the Kuiper package.
- *
- * (c) Ye Wenbin <wenbinye@gmail.com>
- *
- * For the full copyright and license information, please view the LICENSE
- * file that was distributed with this source code.
- */
-
 declare(strict_types=1);
 
 namespace kuiper\jsonrpc\server;
 
-use GuzzleHttp\Psr7\Utils;
-use kuiper\jsonrpc\config\JsonRpcServerConfiguration;
-use kuiper\jsonrpc\fixtures\service\CalculatorService;
-use kuiper\jsonrpc\TestCase;
 use Laminas\Diactoros\ServerRequestFactory;
+use kuiper\jsonrpc\config\JsonRpcServerConfiguration;
+use kuiper\rpc\RpcServerConfiguration;
+use kuiper\rpc\server\JsonRpcHttpRequestHandler;
+use Psr\Http\Message\ServerRequestInterface;
 
-class ServerConfigTest extends TestCase
+/**
+ * v0.9 服务端装配：JsonRpcServerConfiguration（shim，空定义）+ RpcServerConfiguration
+ *（kuiper/rpc 包自动装配清单接入）提供服务注册、codec 与 HTTP 入口，
+ * PSR-15 handler 端到端处理 JSON-RPC 请求。
+ */
+class ServerConfigTest extends \kuiper\jsonrpc\TestCase
 {
-    public function testName()
+    public function testHandleJsonRpcRequest(): void
     {
-        $request = (new ServerRequestFactory())->createServerRequest('GET', '/')
-            ->withBody(Utils::streamFor(json_encode([
-                'jsonrpc' => '2.0',
-                'id' => 1,
-                'method' => CalculatorService::class.'.add',
-                'params' => [1, 2.1],
-            ])));
-        $response = $this->getContainer()
-            ->get('jsonRpcHttpRequestHandler')
-            ->handle($request);
-        // echo $response->getBody();
-        $this->assertEquals(200, $response->getStatusCode());
-        $this->assertEquals([
-            'jsonrpc' => '2.0',
-            'id' => 1,
-            'result' => 3.1,
-        ], json_decode((string) $response->getBody(), true));
-    }
-
-    public function getConfigurations(): array
-    {
-        return [
-            new JsonRpcServerConfiguration(),
-        ];
-    }
-
-    public function getConfig(): array
-    {
-        return [
+        $container = $this->createContainer([
             'application' => [
-                'server' => [
-                    'ports' => [
-                        3000 => [
-                            'listener' => 'jsonRpcHttpRequestListener',
-                        ],
+                // 严格 JSON-RPC 2.0 报文（v0.9 默认 codec 为 tars，v0.8 兼容）
+                'rpc' => [
+                    'server' => [
+                        'codec' => 'default',
                     ],
                 ],
             ],
-        ];
+        ], new RpcServerConfiguration(), new JsonRpcServerConfiguration());
+
+        /** @var JsonRpcHttpRequestHandler $handler */
+        $handler = $container->get(JsonRpcHttpRequestHandler::class);
+        $response = $handler->handle($this->createRequest([
+            'jsonrpc' => '2.0',
+            'id' => 1,
+            'method' => 'calculator.add',
+            'params' => [1, 2.1],
+        ]));
+
+        $this->assertEquals(200, $response->getStatusCode());
+        // v0.9 的 HttpJsonRpcCodec 输出 result 数组（单返回值包装为单元素数组）
+        $this->assertEquals([
+            'jsonrpc' => '2.0',
+            'id' => 1,
+            'result' => [3.1],
+        ], json_decode((string) $response->getBody(), true));
+    }
+
+    public function testHandleTarsCodecRequest(): void
+    {
+        // 默认 codec 为 tars：v0.8 服务协议，响应带 @extended
+        $container = $this->createContainer([], new RpcServerConfiguration(), new JsonRpcServerConfiguration());
+        /** @var JsonRpcHttpRequestHandler $handler */
+        $handler = $container->get(JsonRpcHttpRequestHandler::class);
+        $response = $handler->handle($this->createRequest([
+            'jsonrpc' => '2.0',
+            'id' => 1,
+            'method' => 'calculator.add',
+            'params' => [1, 2],
+            '@extended' => '1.0',
+        ]));
+
+        $this->assertEquals(200, $response->getStatusCode());
+        $body = json_decode((string) $response->getBody(), true);
+        $this->assertEquals(3, $body['result'][0] ?? $body['result']);
+        $this->assertEquals('1.0', $body['@extended'] ?? null);
+    }
+
+    public function testMalformedJsonReturnsParseError(): void
+    {
+        $container = $this->createContainer([], new RpcServerConfiguration(), new JsonRpcServerConfiguration());
+        /** @var JsonRpcHttpRequestHandler $handler */
+        $handler = $container->get(JsonRpcHttpRequestHandler::class);
+        $response = $handler->handle($this->createRawRequest('{invalid json'));
+
+        $this->assertEquals(200, $response->getStatusCode());
+        $body = json_decode((string) $response->getBody(), true);
+        $this->assertEquals(-32700, $body['error']['code']);
+    }
+
+    private function createRequest(array $data): ServerRequestInterface
+    {
+        return $this->createRawRequest(json_encode($data));
+    }
+
+    private function createRawRequest(string $body): ServerRequestInterface
+    {
+        $factory = new ServerRequestFactory();
+
+        return $factory->createServerRequest('POST', 'http://localhost/rpc')
+            ->withBody((new \Laminas\Diactoros\StreamFactory())->createStream($body));
     }
 }
